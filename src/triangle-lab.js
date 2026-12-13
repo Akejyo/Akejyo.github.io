@@ -220,23 +220,59 @@ const fullLength = 12;
 const rowStride = Math.ceil(16614 / 32);
 const sectorOf = wordIndex => Math.floor(wordIndex / 8); // 32 B / 4 B
 
-// Model each array load separately for one logical loop iteration. A sector
-// touched in two rounds counts once in each. The compiler can regroup rounds.
-function sectorTrace(sample, pruned, round) {
+// (Target LDG.E byte offset, entry within the group) in instruction order
+// from count_rows<unsigned int> in the profiled sm_120 build. Both matched
+// samples have at most 12 entries per lane, hence at most one 8-word group.
+const loadGroups = [
+  [[0x360,2],[0x390,1],[0x3b0,0],[0x3e0,3],[0x450,5],[0x460,4],[0x470,7],[0x490,6]],
+  [[0x7e0,1],[0x830,0],[0x840,2],[0x860,3]],
+  [[0xa60,0],[0xa70,1]],
+  [[0xbb0,0]],
+];
+const targetLoads = loadGroups.flatMap(group => group.map(([pc, offset], index) =>
+  ({pc, offset, index, size: group.length})));
+
+// One column load, one mask load and the corresponding target load. An
+// address shared by lanes counts once per instruction, including cache hits.
+function sectorTrace(sample, pruned, round, instruction) {
   const sources = new Set(), targets = new Set();
   const lanes = sample.lanes.map(([row, start, counts]) => {
-    if (pruned && round > counts.length) return null;
-    const j = round - 1 + (pruned ? start : 0);
+    const length = pruned ? counts.length : fullLength;
+    let index = round - 1;
+    if (instruction) {
+      const {size, offset} = instruction;
+      if (!(length & size)) return null;
+      // Earlier groups consume the higher bits of this lane's length.
+      index = length - length % (2 * size) + offset;
+    } else if (round > length) return null;
+    const j = index + (pruned ? start : 0);
     const column = sample.columns[j];
     const source = sectorOf(sample.wordBase + j);
     const target = sectorOf(row * rowStride + column);
     sources.add(source);
     targets.add(target);
-    return {column, source, target};
+    return {column, source, target, index, hits: counts[j - start] ?? 0};
   });
   // Column IDs and masks have the same indices but live in separate arrays.
   return {lanes, columns: sources.size, masks: sources.size, targets: targets.size,
     total: 2 * sources.size + targets.size};
+}
+
+export function compiledReplay(sample, pruned) {
+  const lengths = sample.lanes.map(([, , counts]) => pruned ? counts.length : fullLength);
+  const total = lengths.reduce((a, b) => a + b, 0);
+  let triangles = 0, visited = 0, sectorSum = 0, issued = 0;
+  return targetLoads.map(instruction => {
+    const sectors = sectorTrace(sample, pruned, null, instruction);
+    const participants = sectors.lanes.filter(Boolean);
+    if (participants.length) issued++;
+    visited += participants.length;
+    sectorSum += sectors.total;
+    // Attribute matches to the words loaded so far. The POPCs are separate.
+    for (const lane of participants) triangles += lane.hits;
+    return {instruction, lengths, sectors, active: participants.length,
+      total, visited, issued, sectorSum, triangles};
+  });
 }
 
 export function traceWarp(sample, pruned, round) {
@@ -286,8 +322,8 @@ function sectorMeter() {
   });
   const delta = el("div", "tc-sector-delta");
   box.append(title, grid, delta);
-  function draw(round, states) {
-    heading.textContent = "Memory sectors · round " + round;
+  function draw(round, states, compiled) {
+    heading.textContent = "Memory sectors · " + (compiled ? "load " : "round ") + round;
     rows.forEach(({fields, total}, i) => {
       const s = states[i].sectors;
       total.textContent = s.total;
@@ -299,6 +335,11 @@ function sectorMeter() {
     const [before, after] = states.map(s => s.sectors);
     const describe = s => "column " + s.columns + ", mask " + s.masks + ", target " + s.targets + ", total " + s.total;
     grid.setAttribute("aria-label", "Full row, " + describe(before) + ". Pruned, " + describe(after) + ".");
+    if (compiled) {
+      delta.textContent = "Sectors so far, including column and mask reads · " +
+        states[0].sectorSum + " full / " + states[1].sectorSum + " pruned.";
+      return;
+    }
     const saved = before.total - after.total;
     delta.textContent = (saved ? Math.abs(saved) + (saved > 0 ? " fewer" : " more") +
       (Math.abs(saved) === 1 ? " sector" : " sectors") : "Same sector count") +
@@ -310,9 +351,86 @@ function sectorMeter() {
   return {box, draw};
 }
 
+// Align the two runs by target instruction. Widths 2 and 1 are absent in
+// the full scan. The two example lanes below are from the pruned run.
+function loadTimeline(seek) {
+  const box = el("div", "tc-loads");
+  const equation = el("div", "tc-equation");
+  const grid = el("div", "tc-paths");
+  grid.append(el("span", "", "Group"));
+  let start = 1;
+  const buttons = loadGroups.map(group => {
+    const first = start;
+    start += group.length;
+    const jump = el("button", "", group.length);
+    jump.type = "button";
+    jump.title = "Jump to the " + group.length + "-word group";
+    jump.setAttribute("aria-label", jump.title);
+    jump.addEventListener("click", () => seek(first));
+    grid.append(jump);
+    return jump;
+  });
+  grid.append(el("span", "", "Total"));
+  const rows = ["Full row", "Pruned", "Lane", "Lane"].map(name => {
+    const label = el("span", "", name);
+    grid.append(label);
+    const cells = loadGroups.flatMap(group => {
+      const strip = el("div", "tc-path");
+      strip.setAttribute("aria-hidden", "true");
+      grid.append(strip);
+      return group.map(() => {
+        const tile = el("i");
+        strip.append(tile);
+        return tile;
+      });
+    });
+    const total = el("b");
+    grid.append(total);
+    return {label, cells, total};
+  });
+  const pc = el("div", "tc-pc");
+  const hint = el("div", "tc-hint");
+  hint.setAttribute("role", "status");
+  box.append(equation, grid, pc, hint);
+  function draw(traces, round, sample) {
+    const [full, cut] = traces;
+    const pair = sample === warpSamples[1] ? [0, 1] : [1, 10];
+    const now = cut[round - 1];
+    const {size, pc: address, index} = now.instruction;
+    equation.replaceChildren(el("span", "", "Full  8 + 4 = " + full.at(-1).issued),
+      el("span", "", "→   Pruned  8 + 4 + 2 + 1 = " + cut.at(-1).issued));
+    buttons.forEach((button, i) => button.setAttribute("aria-current", String(loadGroups[i].length === size)));
+    rows.forEach(({label, cells, total}, i) => {
+      const lane = i >= 2 ? pair[i - 2] : null;
+      if (i >= 2) label.textContent = "Lane " + lane;
+      const trace = i === 0 ? full : cut;
+      const uses = state => i < 2 ? state.active > 0 : !!state.sectors.lanes[lane];
+      const count = trace.filter(uses).length;
+      total.textContent = count;
+      total.setAttribute("aria-label", count + (i < 2 ? " target loads" : " words after pruning"));
+      cells.forEach((cell, k) => {
+        cell.className = !uses(trace[k]) ? "removed" :
+          k + 1 === round ? "now" : k < round ? "done" : "pending";
+      });
+    });
+    pc.textContent = "0x" + address.toString(16) + "  LDG.E   ·   " + size + "-word group   ·   load " + (index + 1) + "/" + size;
+    const [a, b] = pair;
+    const active = pair.filter(lane => now.sectors.lanes[lane]);
+    const text = active.length === 2 ? "Lanes " + a + " and " + b + " load together." :
+      "Lane " + active[0] + " loads. Lane " + (active[0] === a ? b : a) + " skips this group.";
+    hint.textContent = text + (round > fullLength ? " The full scan is finished." :
+      " The full scan still uses all 32 lanes.");
+  }
+  return {box, draw};
+}
+
 function warp(root) {
   let sample = warpSamples[0], round = 1, timer = null;
+  let compiled = false, traces;
+  const limit = () => compiled ? targetLoads.length : fullLength;
   const meter = sectorMeter();
+  const timeline = loadTimeline(seek);
+  const note = el("div", "tc-note");
   let states;
   const toolbar = el("div", "tc-playback");
   const step = el("input", "tc-scrub");
@@ -345,20 +463,20 @@ function warp(root) {
   function stop() {
     clearInterval(timer);
     timer = null;
-    play.textContent = round === fullLength ? "Replay" : "Play";
+    play.textContent = round === limit() ? "Replay" : "Play";
   }
   function seek(to) {
-    round = Math.max(1, Math.min(fullLength, to));
+    round = Math.max(1, Math.min(limit(), to));
     stop();
     draw();
   }
   const play = action("Play", () => {
     if (timer !== null) return stop();
-    if (round === fullLength) seek(1);
+    if (round === limit()) seek(1);
     play.textContent = "Pause";
     timer = setInterval(() => {
       round++;
-      if (round === fullLength) stop();
+      if (round === limit()) stop();
       draw();
     }, 850);
   });
@@ -370,9 +488,15 @@ function warp(root) {
   const presets = choices("Choose a group of edges from ex11",
     ["Shorter loop", "One long lane"], index => {
       sample = warpSamples[index];
-      picker.value = index ? "0" : "31";
-      seek(1);
+      picker.value = index ? "0" : compiled ? "1" : "31";
+      configure();
     });
+  const views = choices("Replay view", ["Source loop", "Compiled loads"], index => {
+    compiled = index === 1;
+    configure();
+  });
+  const controls = el("div", "tc-controls");
+  controls.append(presets, views);
 
   const panels = ["Full row", "Pruned"].map(title => {
     const panel = el("div", "tc-panel");
@@ -384,7 +508,6 @@ function warp(root) {
     matrix.setAttribute("aria-hidden", "true");
     const columns = Array.from({length: 32}, (_, lane) => {
       const column = el("div", "tc-lane");
-      for (let r = 0; r < fullLength; r++) column.append(el("i"));
       column.append(el("span", "", lane));
       column.addEventListener("click", () => {
         picker.value = String(lane);
@@ -405,19 +528,25 @@ function warp(root) {
       counts.length + " · " + hits + (hits === 1 ? " triangle" : " triangles");
     const numbers = states.map(s => s.sectors.lanes[lane]?.target ?? "idle");
     address.textContent = "Target sector · " + numbers.join(" → ");
+    if (compiled) {
+      const path = loadGroups.map(g => g.length).filter(k => counts.length & k);
+      address.textContent += " · Pruned path " + path.join(" + ");
+    }
     for (const {columns} of panels) {
       columns.forEach((col, i) => col.classList.toggle("selected", i === lane));
     }
   }
   picker.addEventListener("change", inspect);
   function draw() {
-    label.textContent = "Round " + round + " / " + fullLength;
+    label.textContent = (compiled ? "Load " : "Round ") + round + " / " + limit();
     step.value = round;
     step.setAttribute("aria-valuetext", label.textContent);
     prev.disabled = round === 1;
-    next.disabled = round === fullLength;
-    states = [traceWarp(sample, false, round), traceWarp(sample, true, round)];
-    meter.draw(round, states);
+    next.disabled = round === limit();
+    states = compiled ? traces.map(trace => trace[round - 1]) :
+      [traceWarp(sample, false, round), traceWarp(sample, true, round)];
+    if (compiled) timeline.draw(traces, round, sample);
+    meter.draw(round, states, compiled);
     panels.forEach(({columns, active, visits, matches}, i) => {
       const state = states[i];
       active.textContent = state.active + "/32 active";
@@ -426,6 +555,12 @@ function warp(root) {
       columns.forEach((column, lane) => {
         const n = state.lengths[lane];
         column.title = "Lane " + lane + " · " + n + " visits";
+        if (compiled) {
+          const read = state.sectors.lanes[lane];
+          column.firstChild.className = read ? "now" : "removed";
+          column.title += read ? " · column " + read.column : " · idle";
+          return;
+        }
         for (let r = 1; r <= fullLength; r++) {
           column.children[r-1].className = r > n ? "removed" :
             r < round ? "done" : r === round ? "now" : "pending";
@@ -433,6 +568,15 @@ function warp(root) {
       });
     });
     const [full, cut] = states;
+    if (compiled) {
+      feedback.textContent = round === limit() ?
+        "Both scans find " + cut.triangles + " triangles. Target loads rise from " + full.issued + " to " +
+          cut.issued + ", while target sectors fall from " + full.visited + " to " + cut.visited + "." :
+        "Target sectors so far · " + full.visited + " full / " + cut.visited + " pruned. " +
+          "Each active lane reads a different target sector.";
+      inspect();
+      return;
+    }
     const remaining = cut.rounds - round;
     const message = remaining > 0
       ? cut.active + " lanes still checking words after pruning."
@@ -450,15 +594,44 @@ function warp(root) {
     inspect();
   }
   const legend = el("div", "tc-key");
-  for (const [name, text] of [["done","Done"],["now","This round"],["pending","Later"],["removed","Skipped"]]) {
+  const current = el("span");
+  for (const [name, text] of [["done","Done"],["now",""],["pending","Later"],["removed","Skipped"]]) {
     const key = el("span", "", text);
     key.prepend(el("i", name));
+    if (name === "now") key.append(current);
     legend.append(key);
   }
-  draw();
-  root.replaceChildren(el("div", "tc-title", "02  /  Warp replay · ex11"), presets, toolbar,
-    legend, ...panels.map(p => p.panel), meter.box, inspector, feedback,
-    el("div", "tc-note", "Select a lane to see its target sector. The tiles count sectors touched in one logical round. Cache hits still count. GPU instructions can group visits differently."));
+  function configure() {
+    root.classList.toggle("tc-compiled", compiled);
+    timeline.box.hidden = !compiled;
+    current.textContent = compiled ? "This load" : "This round";
+    step.max = limit();
+    step.setAttribute("aria-label", compiled ? "Target load instruction" : "Loop round");
+    if (compiled) traces = [compiledReplay(sample, false), compiledReplay(sample, true)];
+    for (const {columns} of panels) {
+      for (const col of columns) {
+        const label = col.lastChild;
+        col.replaceChildren(...Array.from({length: compiled ? 1 : fullLength}, () => el("i")), label);
+      }
+    }
+    note.textContent = compiled ?
+      "Each step follows one target load in the compiled code. The meter includes the associated column and mask reads. Triangle counts credit the loaded words. Playback speed is illustrative." :
+      "Select a lane to see its target sector. The tiles count sectors touched in one logical round. Cache hits still count. GPU instructions can group visits differently.";
+    seek(1);
+  }
+  root.replaceChildren(el("div", "tc-title", "02  /  Warp replay · ex11"), controls, toolbar,
+    legend, timeline.box, ...panels.map(p => p.panel), meter.box, inspector, feedback, note);
+  configure();
+  // The walkthrough links directly to the first differing group.
+  function openWalkthrough() {
+    presets.children[1].click();
+    views.children[1].click();
+    seek(9);
+  }
+  for (const link of document.querySelectorAll('a[href="#compiled-loads"]')) {
+    link.addEventListener("click", openWalkthrough);
+  }
+  if (location.hash === "#compiled-loads") openWalkthrough();
   document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); });
 }
 

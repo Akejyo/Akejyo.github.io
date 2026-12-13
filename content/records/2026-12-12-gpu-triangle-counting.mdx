@@ -7,7 +7,7 @@ number: "030"
 author: Akejyo
 original: true
 lang: en
-readingTime: 8
+readingTime: 10
 cover: /assets/articles/triangle-words.svg
 selected: false
 ---
@@ -51,13 +51,18 @@ One visit reads three things. The **column** tells us where to look, the **mask*
 
 The GPU groups addresses from a single load into [32-byte sectors](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#coalesced-access-to-global-memory). Eight consecutive 32-bit words fit in one aligned sector. If several lanes need words in that sector, the load touches it only once.
 
-Press **Play** or drag the slider. Each column of squares follows one lane. The tiles below the two grids count sectors touched in the highlighted round. Compare round 1 with round 12 in **One long lane**.
+Start in **Source loop**. Press **Play** or drag the slider. Each column follows one lane. The tiles below the grids count sectors touched in that round. Compare rounds 1 and 12 in **One long lane**.
 
+Then switch to **Compiled loads**. Watch lanes 0 and 1 at loads 9 and 13. They finish the same loop along different paths. The [code walkthrough](#how-can-a-12-word-loop-issue-15-target-loads) explains why.
+
+<div id="compiled-loads">
 <TriangleLab view="warp">
   In the first group, pruning reduces 384 visits to 155 and the longest loop from 12 rounds to 9. Both scans find 404 triangles. In the second group, visits fall from 384 to 194. Both scans find 336 triangles. In the logical replay, the last round touches 34 sectors before pruning and 3 after.
+  In the compiled second group, lane 0 takes the 8- and 4-word paths and lane 1 takes the 8-, 2- and 1-word paths. The warp issues 12 target loads before pruning and 15 after.
 </TriangleLab>
+</div>
 
-In **Shorter loop**, only three lanes still have work in round 9. By the end of that round, they have found all 404 triangles. The full scan has found just 166 and still has three rounds to go.
+In the source loop for **Shorter loop**, only three lanes still have work in round 9. By the end of that round, they have found all 404 triangles. The full scan has found just 166 and still has three rounds to go.
 
 In **One long lane**, lane 0 still needs 12 rounds. Pruning saves **190 word visits**. Where does that help?
 
@@ -78,7 +83,94 @@ A [warp shuffle](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendic
 
 ## What did the GPU actually do?
 
-The replay follows the source loop. The compiled kernel handles eight words at a time, then handles groups of four, two and one. In **One long lane**, the full scan takes 8 + 4 target loads. With uneven lengths, different lanes need all three remainder paths. The warp issues 8 + 4 + 2 + 1 loads, yet those loads touch **194 target sectors instead of 384**.
+### How can a 12-word loop issue 15 target loads?
+
+In [One long lane](#compiled-loads), lane 0 needs 12 words after pruning and lane 1 needs 11. They execute the first eight target loads together. Then the compiler gives them different ways to finish.
+
+Here is the counting loop with the 32-bit version of `matches` written out. Each thread takes one edge. Its task specifies a range of nonempty source words and the start of the target row. Here `U` is a 32-bit unsigned integer.
+
+```cpp
+const auto t = tasks[i];
+for (U j = t.first; j < t.limit; ++j) {
+    U col = cols[j];
+    U mask = masks[j];
+    U target = table[t.base + col];
+    hits += __popc(mask & target);
+}
+```
+
+Each iteration has three loads. We count just the third one here. When several lanes execute that line together, the warp issues **one target load instruction**. Each participating lane supplies its own address.
+
+I checked the GPU machine code (SASS) with [cuobjdump](https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html#cuobjdump). For this 32-bit build, the compiler unrolled the main loop eight times. That means eight copies of the lookup, each with its own target load. The remaining zero to seven words fit into groups of four, two and one.
+
+Here is the equivalent control flow in pseudocode. Each `take(k)` processes the next `k` words and advances `j` by that amount.
+
+```cpp
+unsigned j = t.first;
+unsigned m = t.limit - t.first;
+while (m >= 8) {
+    take(8);
+    m -= 8;
+}
+if (m & 4) take(4);
+if (m & 2) take(2);
+if (m & 1) take(1);
+```
+
+Before pruning, all 32 lanes have 12 words. After eight lookups every lane has four left. The warp finishes in **8 + 4 = 12 target loads**.
+
+After pruning, lane 0 has four words left and lane 1 has three. Each test checks one bit of the remainder. Four is `100` in binary, so lane 0 runs the four-word group. Three is `011`, so lane 1 skips that group and returns for two lookups and then one. **The warp runs every group needed by at least one lane.**
+
+<div className="tc-load-table">
+
+| Pruned | 8 | 4 | 2 | 1 | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lane 0 | 8 | 4 | – | – | 12 words |
+| Lane 1 | 8 | – | 2 | 1 | 11 words |
+| Warp | 8 | 4 | 2 | 1 | **15 instructions** |
+
+</div>
+
+These two lanes already need all four groups. The other 30 lanes change how many addresses each instruction carries. In this warp each active lane reads a different target sector.
+
+In the [compiled replay](#compiled-loads), select **4** to see lane 0 finish while lane 1 waits. Select **2** to see lane 1 return after the full scan has finished. The instruction address above the lane grids comes from the compiled kernel.
+
+<div className="tc-load-table">
+
+| Loads | Lanes before | Lanes after | Target sectors after |
+| --- | ---: | ---: | ---: |
+| 8 | 32 | 10 | 80 |
+| 4 | 32 | 15 | 60 |
+| 2 | 0 | 17 | 34 |
+| 1 | 0 | 20 | 20 |
+
+</div>
+
+The full scan touches **12 × 32 = 384** target sectors. The pruned scan touches **8 × 10 + 4 × 15 + 2 × 17 + 1 × 20 = 194**. The busiest lane still checks 12 words. The extra three instructions let shorter lanes finish their own work.
+
+Why do some source sector counts change when I switch views? The compiler groups different lanes together and reorders loads within each group. For example, the first three target loads in the eight-word group read its third, second and first entries. A source sector that several lanes share in one logical round can appear in multiple instructions.
+
+<details className="tc-assembly">
+<summary>Check the loads in the compiled kernel</summary>
+
+Here are the relevant instructions from the one-word tail in the profiled `sm_120` binary. The column and mask loads come first. The target load at `0xbb0` depends on the column.
+
+```text
+0xb60  LDG.E R5, desc[UR6][R4.64]       // cols[j]
+0xb80  LDG.E R2, desc[UR6][R2.64]       // masks[j]
+0xb90  IADD R9, R16, R5                 // base + col
+0xba0  IMAD.WIDE.U32 R6, R9, 0x4, R6    // byte address
+0xbb0  LDG.E R7, desc[UR6][R6.64]       // table[base + col]
+0xbc0  LOP3.LUT R8, R7, R2, RZ, 0xc0, !PT
+0xbd0  POPC R8, R8
+0xbe0  IADD R21, R8, R21
+```
+
+The 8-, 4-, 2- and 1-word groups contain 24, 12, 6 and 3 global loads across the three arrays. Counting all three arrays plus the three loads that read the task descriptor gives **39 warp load requests before pruning and 48 after** for this group of edges. These counts come from the compiled code and the lane lengths. The profiler table below covers the entire graph.
+
+</details>
+
+### What the profiler measured on ex11
 
 I profiled the **entire ex11 graph** on an RTX 5060 Laptop GPU. The table combines Nsight Compute counters with separate CUDA event timings for the same 32-bit kernel.
 
@@ -144,4 +236,6 @@ Now when I look at a GPU profile, I start with three questions. **Which lookups 
 
 **Measurement notes**
 
-I took the median within each process, then the median of three passes per graph. The width sweep used the geometric mean of two pass medians. Cross-graph summaries use geometric means. CUDA events include counting and the device reduction. Graph construction, packing, uploads and result readback are outside the timer. The warp replay reconstructs addresses from ex11. It counts each array's sectors separately on each logical round. The four-lane demo models three ways to read the same data. The profiler table and timing chart use recorded GPU measurements.
+I took the median within each process, then the median of three passes per graph. The width sweep used the geometric mean of two pass medians. Cross-graph summaries use geometric means. CUDA events include counting and the device reduction. Graph construction, packing, uploads and result readback are outside the timer.
+
+Both warp views reconstruct addresses from ex11. **Source loop** groups visits by loop iteration. **Compiled loads** follows the target load instructions in program order for this build. It pairs each target load with its corresponding column and mask reads. The animation speed is illustrative. The four-lane demo models three ways to read the same data. The profiler table and timing chart use recorded GPU measurements.

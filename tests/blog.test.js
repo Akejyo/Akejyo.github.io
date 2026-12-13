@@ -206,6 +206,10 @@ test("triangle demos keep a readable fallback and load only in the matching arti
   assert.match(html, /8 instead of 14/);
   assert.match(html, /6,311,237/);
   assert.match(html, /3,691,407/);
+  assert.match(html, /id="compiled-loads"/);
+  assert.match(html, /id="how-can-a-12-word-loop-issue-15-target-loads"/);
+  assert.match(html, /0xbb0/);
+  assert.match(html, /<details class="tc-assembly">/);
   assert.match(html, /384 visits to 155/);
   assert.match(html, /37\.24, 26\.21, 25\.48 and 24\.93/);
   assert.equal(post.lang, "en");
@@ -303,4 +307,38 @@ test("ex11 round 5 needs four different target words for the first four lanes", 
     const result = traceBroadcast(mode);
     assert.deepEqual([result.loads, result.sectors, result.hits], expected);
   }
+});
+
+test("the compiled ex11 replays follow target LDGs and visit each retained word once", async () => {
+  const { compiledReplay, traceWarp, warpSamples } = await import("../src/triangle-lab.js");
+  for (const [i, sample] of warpSamples.entries()) {
+    for (const pruned of [false, true]) {
+      const trace = compiledReplay(sample, pruned);
+      const last = trace.at(-1);
+      const source = traceWarp(sample, pruned, 12);
+      const ends = [7, 11, 13, 14];
+      const expected = pruned ? [[10,8,13,17],[10,15,17,20]][i] : [32,32,0,0];
+      assert.deepEqual(ends.map(k => trace[k].active), expected);
+      assert.deepEqual(trace.map(s => s.instruction.pc),
+        [0x360,0x390,0x3b0,0x3e0,0x450,0x460,0x470,0x490,0x7e0,0x830,0x840,0x860,0xa60,0xa70,0xbb0]);
+      assert.equal(last.issued, pruned ? 15 : 12);
+      assert.equal(last.triangles, source.triangles);
+      assert.equal(last.visited, source.total);
+      assert.equal(last.sectorSum, pruned ? [189,238][i] : 408);
+      for (const state of trace) assert.equal(state.active, state.sectors.targets);
+      for (const [lane, length] of source.lengths.entries()) {
+        const indices = trace.map(s => s.sectors.lanes[lane]).filter(Boolean).map(l => l.index);
+        assert.deepEqual(indices.sort((a,b) => a-b), Array.from({length}, (_, k) => k));
+      }
+    }
+  }
+});
+
+test("the first two pruned lanes diverge after load 8 and together use all 15 loads", async () => {
+  const { compiledReplay, warpSamples } = await import("../src/triangle-lab.js");
+  const trace = compiledReplay(warpSamples[1], true);
+  const indices = lane => trace.map(s => s.sectors.lanes[lane]?.index ?? null);
+  assert.deepEqual(indices(0), [2,1,0,3,5,4,7,6,9,8,10,11,null,null,null]);
+  assert.deepEqual(indices(1), [2,1,0,3,5,4,7,6,null,null,null,null,8,9,10]);
+  assert.deepEqual(trace.map(s => s.triangles), [7,15,32,41,59,73,94,113,135,170,196,230,247,290,336]);
 });

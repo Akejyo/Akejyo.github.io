@@ -195,3 +195,31 @@ test('Persona composition supplies real responsive assets, a native flower targe
   const controller=await readFile(new URL('../src/story.js',import.meta.url),'utf8');
   assert.doesNotMatch(controller,/irisResponse|eligibleEye|eyeTimer|forcePortraitEligible/);
 });
+
+test("triangle demos keep a readable fallback and load only in the matching article", async () => {
+  const post = posts.find(p => p.slug === "2026-12-12-gpu-triangle-counting");
+  const html = await (await fetch(base + "/records/" + post.slug)).text();
+  assert.match(html, /data-tc-lab="words"/);
+  assert.match(html, /data-tc-lab="measurements"/);
+  assert.match(html, /37\.24、26\.21、25\.48 和 24\.93/);
+  for (const ext of ["js", "css"]) {
+    const path = "/src/triangle-lab." + ext;
+    assert.ok(html.includes(path));
+    assert.equal((await fetch(base + path)).status, 200);
+    assert.ok(!(await (await fetch(base + "/records")).text()).includes(path));
+  }
+});
+
+test("the same two triangles survive all word widths and cuts", async () => {
+  const { traceWords, results } = await import("../src/triangle-lab.js");
+  for (const [width, visits] of [[8, [5,4,2]], [16, [4,4,2]], [32, [2,2,1]], [64, [1,1,1]]]) {
+    for (let stage = 0; stage < 3; stage++) {
+      const trace = traceWords(width, stage);
+      assert.equal(trace.candidates.length, [9,6,4][stage]);
+      assert.equal(trace.visits.length, visits[stage]);
+      assert.deepEqual(trace.hits, [12,27]);
+    }
+  }
+  assert.deepEqual(traceWords(8, 2).visits, [1,3]);
+  assert.deepEqual(results[0][1].map(row => row[2]), [37.24,26.21,25.48,24.93]);
+});

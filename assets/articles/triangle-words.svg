@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 360" width="720" height="360">
+  <title>Two triangles sharing an edge, with the two matching neighbors highlighted</title>
+  <defs>
+    <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse">
+      <path d="M0 0h30v30" fill="none" stroke="#c1d0d6" stroke-width="1"/>
+    </pattern>
+    <g id="word" stroke="#708999" stroke-width="1.5">
+      <rect width="200" height="25" rx="2" fill="#f7f8f8"/>
+      <path fill="none" d="M25 0v25M50 0v25M75 0v25M100 0v25M125 0v25M150 0v25M175 0v25"/>
+    </g>
+  </defs>
+  <rect width="720" height="360" fill="#e9f0f3"/>
+  <rect width="720" height="360" fill="url(#grid)"/>
+  <g fill="#486a80" opacity=".14">
+    <path d="M330 176 443 46 572 176Z"/>
+    <path d="m330 176 242 0-71 96Z"/>
+  </g>
+  <path d="M330 176 443 46 572 176 501 272Z M330 176H572" fill="none" stroke="#344f63" stroke-width="6"/>
+  <path d="m443 46-139 21-119 70 145 39-66 88 237 8m71-96 80-84m-80 84 67 69" fill="none" stroke="#859eac" stroke-width="3"/>
+  <g fill="#486a80"><circle r="15" cx="330" cy="176"/><circle r="15" cx="572" cy="176"/><circle cx="652" cy="92" r="9"/><circle cx="639" cy="245" r="9"/><circle r="9" cx="304" cy="67"/><circle r="9" cx="185" cy="137"/><circle r="9" cx="264" cy="264"/></g>
+  <g fill="#914b50" stroke="#f7f8f8" stroke-width="4"><circle r="18" cx="443" cy="46"/><circle r="18" cx="501" cy="272"/></g>
+  <g transform="translate(208 311)">
+    <use href="#word"/><use href="#word" x="216"/>
+    <g fill="#486a80"><rect x="178" y="3" width="19" height="19"/><rect x="244" y="3" width="19" height="19"/></g>
+    <g fill="#914b50"><rect x="103" y="3" width="19" height="19"/><rect x="294" y="3" width="19" height="19"/></g>
+  </g>
+</svg>

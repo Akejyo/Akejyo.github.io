@@ -52,6 +52,10 @@ function Figure({ src, alt, caption, width = 1200, height = 700 }) {
     h("figcaption", null, caption),
   );
 }
+// The MDX text stays readable without the interactive module.
+function TriangleLab({ view, children }) {
+  return h("figure", { className: "tc-lab", "data-tc-lab": view }, children);
+}
 function Table(props) {
   return h(
     "div",
@@ -94,6 +98,7 @@ export async function loadPosts(
           h(Content, {
             components: {
               Figure,
+              TriangleLab,
               table: Table,
               img: TyporaImage,
             },
@@ -122,7 +127,7 @@ export async function loadPosts(
         date: String(data.date),
         slug,
         html,
-        readingTime,
+        readingTime: Number.isInteger(data.readingTime) && data.readingTime > 0 ? data.readingTime : readingTime,
         headings,
       };
     }),

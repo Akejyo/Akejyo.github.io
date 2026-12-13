@@ -24,7 +24,7 @@ await write('404/index.html',notFound().html);
 await write('design-system/index.html',await readFile(path.join(root,'index.html')));
 await write('preview.html',await readFile(path.join(root,'preview.html')));
 // Explicit client allowlist: no QA, server, MDX sources, documentation or credentials.
-const clients=['home-particles.js','particle-engine.js','particle-motion.js','particle-sampling.js','gallery.css','gallery.js','styles.css','components.js','main.js','blog.css','blog.js','folklore.css','collapse.css','collapse.js','collapse-art.js','story.css','story.js','story-arrival.js','effect-events.js','environment.js'];
+const clients=['home-particles.js','particle-engine.js','particle-motion.js','particle-sampling.js','gallery.css','gallery.js','styles.css','components.js','main.js','blog.css','blog.js','triangle-lab.js','triangle-lab.css','folklore.css','collapse.css','collapse.js','collapse-art.js','story.css','story.js','story-arrival.js','effect-events.js','environment.js'];
 for(const file of clients)await write('src/'+file,await readFile(path.join(root,'src',file)));
 async function copyImages(dir,relative='assets'){
   for(const entry of await readdir(dir,{withFileTypes:true})){

@@ -201,7 +201,11 @@ test("triangle demos keep a readable fallback and load only in the matching arti
   const html = await (await fetch(base + "/records/" + post.slug)).text();
   assert.match(html, /data-tc-lab="words"/);
   assert.match(html, /data-tc-lab="measurements"/);
-  assert.match(html, /37\.24、26\.21、25\.48 和 24\.93/);
+  assert.match(html, /data-tc-lab="warp"/);
+  assert.match(html, /384 visits to 155/);
+  assert.match(html, /37\.24, 26\.21, 25\.48 and 24\.93/);
+  assert.equal(post.lang, "en");
+  assert.doesNotMatch(post.html, /[\u4e00-\u9fff]/);
   for (const ext of ["js", "css"]) {
     const path = "/src/triangle-lab." + ext;
     assert.ok(html.includes(path));
@@ -222,4 +226,38 @@ test("the same two triangles survive all word widths and cuts", async () => {
   }
   assert.deepEqual(traceWords(8, 2).visits, [1,3]);
   assert.deepEqual(results[0][1].map(row => row[2]), [37.24,26.21,25.48,24.93]);
+});
+
+test("ex11 replay keeps 32 matched edges and equal final triangle counts", async () => {
+  const { traceWarp, warpSamples } = await import("../src/triangle-lab.js");
+  const cases = [
+    { active: [32,30,24,18,16,11,11,10,3,0,0,0], visits: 155, hits: 404, rounds: 9 },
+    { active: [32,29,26,24,22,15,11,10,9,8,7,1], visits: 194, hits: 336, rounds: 12 },
+  ];
+  assert.equal(warpSamples.length, cases.length);
+  warpSamples.forEach((sample, index) => {
+    const expected = cases[index];
+    assert.equal(sample.lanes.length, 32);
+    assert.ok(sample.starts.every(offset => offset % 32 === 0));
+    for (const [target, leading, hits] of sample.lanes) {
+      assert.ok(target > sample.source && leading >= 0 && hits.length > 0 && leading + hits.length <= 12);
+      assert.ok(hits.every(n => Number.isInteger(n) && n >= 0 && n <= 32));
+    }
+    let count = 0;
+    for (let round = 1; round <= 12; round++) {
+      const before = traceWarp(sample, false, round);
+      const after = traceWarp(sample, true, round);
+      count += expected.active[round - 1];
+      assert.equal(before.active, 32);
+      assert.equal(before.visited, 32 * round);
+      assert.equal(after.active, expected.active[round - 1]);
+      assert.equal(after.visited, count);
+      assert.equal(after.rounds, expected.rounds);
+      assert.equal(after.total, expected.visits);
+      assert.ok(after.triangles >= before.triangles);
+      if (round >= expected.rounds) assert.equal(after.triangles, expected.hits);
+      if (round === 12) assert.equal(before.triangles, expected.hits);
+    }
+  });
+  assert.equal(traceWarp(warpSamples[0], false, 9).triangles, 166);
 });

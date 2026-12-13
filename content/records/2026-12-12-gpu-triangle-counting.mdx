@@ -1,98 +1,112 @@
 ---
-title: "GPU 三角形计数中，为什么线程更闲了，程序却更快了？"
+title: "Why did my GPU count triangles faster with fewer active threads?"
 date: "2026-12-12"
 category: HPC
-description: 从一条边、两次位字查询说起。动手改一改位宽，再看看 32 张真实图上的 GPU 实测结果。
+description: Step through a warp, one bitmap word at a time. Then compare the replay with measurements on 32 real graphs.
 number: "030"
 author: Akejyo
 original: true
-lang: zh-CN
-readingTime: 5
+lang: en
+readingTime: 6
 cover: /assets/articles/triangle-words.svg
 selected: false
 ---
 
-读 [WeTriC](/records/2026-10-1-Wedge-parallel/) 时，我很在意一个问题。一组 GPU 线程里，有的早就干完了，有的还在查邻居，怎么才能让它们尽量同时收工？
+When I read [WeTriC](/records/2026-10-1-Wedge-parallel/), I kept thinking about how to get a group of GPU threads to finish their work together. Then I tried pruning the search in my own triangle counter, BlockWord-TC.
 
-后来我自己做了一个三角形计数器 BlockWord-TC。给它加上剪枝后，我把 Nsight Compute 的分析结果和单独测的运行时间放在一起，发现了一件怪事。
+**The average number of active threads per warp instruction fell from 27.85 to 16.72. The counting kernel got faster, dropping from 37.24 to 24.93 microseconds.**
 
-**每条 warp 指令平均活跃的线程从 27.85 个降到 16.72 个，计数时间却从 37.24 微秒降到 24.93 微秒。**
+That left me with a better question. How many of those busy threads were looking for matches they could never find?
 
-我把其中一条边的工作拆开看，才发现之前漏掉了一个问题。那些忙着的线程，有多少时间花在了必然失败的查询上？
+## How many lookups does one edge need?
 
-## 一条边到底查几次？
+Pick an edge and look for neighbors its endpoints have in common. Each match closes a triangle. To count each triangle once, I rank the vertices and keep only neighbors with a higher rank. A triangle is then counted on the edge between its two lowest-ranked vertices.
 
-找三角形最直观的办法，是拿一条边，看看两端有没有共同的邻居。为了避免数三次，我先给顶点排好序，每个点只保留排在自己后面的邻居。这样，一个三角形只会在排名最靠前的两个点之间被数到。
+Take the edge **1 → 10**. Here are the two lists of higher-ranked neighbors.
 
-假设正在处理边 **1 → 10**。两行里写的都是排好序的邻居编号。
+- Vertex 1 has 2, 8, 10, **12**, 15, 25, **27**, 44, 63.
+- Vertex 10 has **12**, **27**, 35.
 
-- 顶点 1 有 2、8、10、**12**、15、25、**27**、44、63。
-- 顶点 10 有 **12**、**27**、35。
+There are two matches. Even before comparing the lists, we know that every possible match must be greater than 10 and at most 35.
 
-答案是两个三角形。现在想想，如果早就知道第二行的所有数都大于 10，最大也只有 35，第一行还有必要从 2 一直查到 63 吗？
+My implementation, *Shared*, lets many edges reuse the same source row. It packs neighbors into bitmap words. With eight bits per word, ranks 0–7 share one word, ranks 8–15 share the next, and so on. A set bit means the neighbor is present. A bitwise AND of corresponding words keeps the common neighbors. Counting the remaining ones gives the number of matches.
 
-我把多个线程共用同一行数据的版本叫作 Shared。它把每一行邻居存成位图。以 8 位为例，编号 0 到 7 放在同一个**位字**里，8 到 15 放在下一个。每一位表示这个编号是否在集合里。把两行对应的位字做一次按位与，再数结果里有几个 1，就知道这一组里有几个共同邻居。
-
-把留下的候选数记作 **Q**，要查的非空源位字数记作 **W**。先选 8 位，点「跳过前缀」去掉不大于 10 的数，再点「截去尾部」去掉大于 35 的数。最后试试换成 32 位。
+**Q** counts candidate neighbors. **W** counts the nonempty source words we visit to check them. Start at 8 bits, choose **Skip prefix**, then **Clip tail**. Try 32 bits next.
 
 <TriangleLab view="words">
-  8 位时，扫描整行要查 5 个字，跳过前缀后查 4 个，再截去尾部只查 2 个。三种情况下命中的都是 12 和 27。
+  At 8 bits, the full scan visits 5 words. Skipping the prefix leaves 4 visits. Clipping the tail leaves 2. All three scans find 12 and 27.
 </TriangleLab>
 
-最后只剩下 12、15、25、27。前两个共用一个字，后两个共用另一个字。中间的 16 到 23 没有候选，直接跳过。所以 **4 个候选只要查 2 次**。如果改用 32 位，这 4 个数全落在同一个字里，一次就够了。
+The four surviving candidates are 12, 15, 25 and 27. The first two share a word, as do the last two. The word for 16–23 is empty, so we skip it. That gives us **four candidates in two visits**. At 32 bits, one visit covers all four.
 
-这里还有个小细节。8 和 10 跟 12 共用一个字，实际读取时，它们的位仍然在。目标行里这两位一定是 0，按位与自然会把它们消掉。这样同一行就能被很多条边共用，不用为每条边另做一份掩码。
+What about 8 and 10? They still occupy bits in the same stored word as 12. Both bits are zero in the target row, so the AND removes them automatically. We can reuse the original masks for every edge.
 
-## 线程更闲，为什么反而更快？
+## Watch a warp count triangles
 
-在这个版本里，一个线程负责一条边。GPU 把 32 个线程编成一组，叫做 warp。换一个邻居很多的顶点，假设这 32 条边都从它出发。原来每个线程都扫完整一行，循环长度整整齐齐。
+In Shared, each thread handles one edge. A GPU executes threads in groups of 32 called *warps*. Each thread position in a warp is a *lane*. On each trip through the counting loop, every lane with work left checks one word. A lane with a shorter list finishes early.
 
-剪枝后，有的边还要查 5 个字，有的只查 1 个。短任务做完后，长任务还在循环，于是同一条指令上活跃的线程变少了。与此同时，那些短任务确实省掉了很多次访存。
+I reconstructed two groups of 32 edges from the real graph **ex11**. Within each group, the same edges occupy the same lanes before and after pruning. All 32 edges share a source row with 12 nonempty words.
 
-我用同一张 **RTX 5060 Laptop GPU** 跑了 32 张真实图。固定 32 位宽和 GPU 上的计数程序（kernel），只改变交给它的查询。下面四步依次加入限制。第三步会在两行的编号范围完全错开时，直接跳过整条边。
+Press **Play** or drag the round slider. Each column is a lane. Each square is one word visit. Follow lane 31 in the first example, then switch to **One long lane** and watch lane 0.
+
+<TriangleLab view="warp">
+  In the first group, pruning reduces 384 visits to 155 and the longest loop from 12 rounds to 9. Both scans find 404 triangles. In the second group, visits fall from 384 to 194, but one lane still needs all 12 rounds. Both scans find 336 triangles.
+</TriangleLab>
+
+In **Shorter loop**, only three lanes still have work in round 9. By the end of that round, they have found all 404 triangles. The full scan has found just 166 and still has three rounds to go.
+
+In **One long lane**, the last round looks almost empty. Lane 0 still has to check its twelfth word. The warp runs just as many loop rounds as before, yet it makes **190 fewer word visits**.
+
+These are two ways pruning can help. It can shorten the longest loop, and it can reduce the number of memory requests within a loop. The replay shows logical visits. A round can take many GPU instructions, and several visits can share a memory transaction. We need hardware measurements to tell how much time we saved.
+
+## What did the GPU actually do?
+
+On the full **ex11** graph, pruning cut visits from 5.22 million to 2.49 million. The average number of active lanes per executed warp instruction dropped from **28.43 to 15.44**. Kernel time fell from **72.64 to 40.67 µs**. That activity metric includes instructions outside the lookup loop, too.
+
+I ran the same 32-bit counting kernel on 32 graphs on an RTX 5060 Laptop GPU. Each step below keeps the previous restrictions. **Reject disjoint** drops an entire edge when the remaining source and target ranges cannot overlap.
 
 <TriangleLab view="measurements">
-  32 张图的计时几何平均值依次为 37.24、26.21、25.48 和 24.93 微秒。跳过前缀带来了最大的一段收益。
+  Across 32 graphs, the geometric mean times were 37.24, 26.21, 25.48 and 24.93 µs. Skipping the prefix accounted for the largest drop.
 </TriangleLab>
 
-切换到 **sme3Db**，只跳过前缀，时间就从 1,142.46 降到 330.43 微秒。再做两步，只省了约 1 微秒。换成 **net75**，最后一步却很值。分给线程的边仍然是 239,190 条，位字查询从 908 万次降到 540 万次，时间从 88.61 降到 59.58 微秒。
+Try **sme3Db**. Skipping the prefix alone takes the time from 1,142.46 to 330.43 µs. The next two checks save about one more microsecond combined. On **net75**, clipping the tail matters much more. The same 239,190 edge tasks make 5.40 million visits instead of 9.08 million, cutting time from 88.61 to 59.58 µs.
 
-再看全部 32 张图，从整行扫描到完整剪枝，**位字查询减少了 54.5%，L2 缓存读取的扇区数减少了 48.5%，warp 指令数却增加了 2.9%**。这解释了为什么只看线程活跃度容易误判。即使线程之间的工作更不均匀，省下的访存仍可能让程序跑得更快。这次的加速比是 **1.494×**。其中，单靠顶点顺序跳过前缀就有 **1.421×**，接着加上后两步，相对只跳前缀又快了约 5%。
+Across the 32 graphs, pruning reduced **word visits by 54.5%** and **L2 cache read sectors by 48.5%**, even as the warp instruction count rose by 2.9%. The kernel sped up by **1.494×**. Just skipping the prefix gave 1.421×. The last two checks together added another 1.051× over that.
 
-我还做过一个反向对照。在已经分块并选好位宽的版本上，保持查询内容不变，只把工作量相近的边排在一起。平均活跃线程从 17.16 回升到 25.67，换来的加速是 **1.067×**。让线程齐步走确实有用，这次省下来的时间却小得多。
+I also tried the reverse experiment. In a version that already used local blocks and a width chosen per graph, I kept every visit and grouped edges of similar lengths together. Active lanes rose from 17.16 to 25.67. The timing gain was **1.067×**. Better balance helped, but removing guaranteed misses had the larger payoff.
 
-## 位字查得越少越好吗？
+## Why not use wider words?
 
-把刚才的例子调到 64 位，整行也只查一次。按这个思路，为什么不一直加宽？
+At 64 bits, even the full row in the first demo fits in one word. Why stop there?
 
-一次查询要读掩码，还要做按位与、数出结果里 1 的个数。字越宽，一次查询本身也可能越贵。在另一组固定位宽实验中，同一批图、同一种按边分工得到了下面的结果。
+Wider masks can take more work to load, intersect and count. In a separate sweep, I kept one thread per edge and changed the word width on the same graphs.
 
-| 位宽 | 位字查询 W | 计数时间 |
+| Word width | Visits (W) | Kernel time |
 | --- | ---: | ---: |
-| 32 位 | 102.1 万 | 25.75 µs |
-| 64 位 | 83.6 万 | **25.22 µs** |
-| 256 位 | 55.1 万 | 30.62 µs |
+| 32 bits | 1.021 M | 25.75 µs |
+| 64 bits | 0.836 M | **25.22 µs** |
+| 256 bits | 0.551 M | 30.62 µs |
 
-从 32 位加到 256 位，查询几乎少了一半，时间却更长。**比较同一种查询时，W 很有用。换了位宽，就得重新问一次查询要付出多少代价。**
+Going from 32 to 256 bits nearly halved the number of visits, yet the kernel slowed down. W is most useful when the cost of a visit stays comparable.
 
-## 省显存也能省时间吗？
+## Does saving memory save time?
 
-再看一个图上的例子。两个三角形只共用一个点，像个蝴蝶结。把它们沿着中间的点拆成两块，每块各建一张小位图，三角形一个也不会丢。这样的块叫双连通分量。
+Picture a bow tie made of two triangles that share a single vertex. Split the graph at that vertex and give each half its own smaller bitmap. Both triangles survive. These pieces are called *biconnected components*.
 
-我原以为拆开还能省下很多跨块查询。结果在另外 8 张真实网络上，去掉不属于任何环的边（桥）、分块和重新编号让常驻显存占用减少了 **57.8%**，计数却只加速了 **1.012×**。
+On eight additional networks, removing bridges (edges on no cycle), splitting the graph and renumbering vertices locally cut resident storage by **57.8%**. The speedup was just **1.012×**.
 
-为什么？假设蝴蝶结中间那个点排在最后，两侧的边都指向它。它没有排名更靠后的邻居，自然也就不会把左右两侧的邻居凑成一对。去桥后固定编号，逐个检查各块共用的顶点，8 张图里原本有 82 对跨块的前向邻居，经过前面的范围检查，**只剩 3 对**留给分块来消除。
+Consider what happens if the center of the bow tie ranks last. Every incident edge points toward it, so the center has no higher-ranked neighbors to pair across the two halves. I checked the shared vertices on all eight networks after removing bridges and fixing the ranks. Only 82 pairs of forward neighbors crossed blocks. The range checks left **three** for the split to eliminate.
 
-## 再看一次秒表
+## What ran just before the timer started?
 
-这次研究里，我最容易忽略的是两次计数之间发生了什么。让分块并选好位宽的 Shared 版本连续处理同一份数据，平均用时 **24.32 µs**。换成多份独立布局轮流运行，同一个 kernel 变成了 **32.97 µs**。这期间数据一直在显存里，最近访问过的内容却可能已经换了。
+With local blocks and the chosen word widths, Shared took **24.32 µs** when I repeated the same layout. Rotating through independently allocated layouts raised that to **32.97 µs**. The data stayed in GPU memory throughout. What the GPU had accessed most recently changed.
 
-跟每张图预先选好的 BTC-TC 或 WeTriC 配置相比，两个数字分别对应 **1.657× 和 1.222×**。对照程序始终连续运行，所以后一个数字衡量的是 Shared 对运行顺序有多敏感。仅凭这些计时，还分不出缓存、频率和功耗各自影响了多少。
+Against a BTC-TC or WeTriC configuration chosen in advance for each graph, those times give **1.657× and 1.222×**. The reference programs repeated one layout in both comparisons. This tests Shared's sensitivity to launch order. The timings alone cannot separate cache effects from changes in clock speed or power.
 
-现在再看 GPU 性能报告，我会先问三个问题。**哪些查询可以直接省掉？剩下的每次查询有多贵？计时之前，GPU 刚刚跑了什么？**
+Now when I look at a GPU profile, I start with three questions. **Which lookups could disappear? What does each remaining lookup cost? What ran immediately before the measurement?**
 
 ---
 
-**测量方法**
+**Measurement notes**
 
-每张图先取单次进程内的计时中位数，再取三轮的中位数，跨图取几何平均。位宽实验单独跑了两轮，取两轮中位数的几何平均。计时包含 GPU 端计数和归约，建图、打包、上传和读回另计。硬件计数器单独采集。上面的交互示例只计算查询次数，计时图展示的是已记录的实验数据。
+I took the median within each process, then the median of three passes per graph. The width sweep used the geometric mean of two pass medians. Cross-graph summaries use geometric means. CUDA events include counting and the device reduction. Graph construction, packing, uploads and result readback are outside the timer. I collected Nsight Compute counters separately. The first two demos replay the algorithm in your browser. The timing chart uses recorded GPU measurements.

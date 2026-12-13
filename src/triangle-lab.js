@@ -128,17 +128,20 @@ function measurements(root) {
       steps[best] + " saved the most time (" + largestDrop.toFixed(2) + " µs vs. the previous step)."));
   }
   draw(0);
-  root.replaceChildren(el("div", "tc-title", "03  /  Measured kernel time · 32 bits"),
+  root.replaceChildren(el("div", "tc-title", "04  /  Measured kernel time · 32 bits"),
     choices("Select a graph", results.map(row => row[0]), draw), chart);
 }
 
 // Two matched warps from ex11, degree then ID order, 32-bit whole-graph B1/B2.
 // starts gives the zero-based descriptor offsets before and after pruning.
+// wordBase indexes both compressed source arrays. columns maps each nonempty
+// source word to its dense column in the aligned ex11 target table.
 // Lane records hold [target rank, leading words skipped, popcounts of kept words].
 // Each full row has 12 nonempty words. Dropped words all have zero matches.
 export const warpSamples = [
   {
     source: 7355, starts: [249632, 242240],
+    wordBase: 89610, columns: [229,230,262,263,265,322,351,352,437,441,442,446],
     lanes: [
       [8409, 3, [3, 0, 1, 1, 2, 4, 2, 2]],
       [8444, 3, [1, 4, 0, 1, 4, 5, 3, 0, 5]],
@@ -176,6 +179,7 @@ export const warpSamples = [
   },
   {
     source: 3169, starts: [98784, 95552],
+    wordBase: 36536, columns: [99,100,199,200,206,207,216,234,235,285,286,287],
     lanes: [
       [3173, 0, [1, 4, 1, 1, 1, 1, 2, 6, 1, 0, 2, 3]],
       [3174, 1, [4, 1, 1, 1, 1, 2, 6, 1, 0, 2, 3]],
@@ -213,6 +217,27 @@ export const warpSamples = [
   },
 ];
 const fullLength = 12;
+const rowStride = Math.ceil(16614 / 32);
+const sectorOf = wordIndex => Math.floor(wordIndex / 8); // 32 B / 4 B
+
+// Model each array load separately for one logical loop iteration. A sector
+// touched in two rounds counts once in each. The compiler can regroup rounds.
+function sectorTrace(sample, pruned, round) {
+  const sources = new Set(), targets = new Set();
+  const lanes = sample.lanes.map(([row, start, counts]) => {
+    if (pruned && round > counts.length) return null;
+    const j = round - 1 + (pruned ? start : 0);
+    const column = sample.columns[j];
+    const source = sectorOf(sample.wordBase + j);
+    const target = sectorOf(row * rowStride + column);
+    sources.add(source);
+    targets.add(target);
+    return {column, source, target};
+  });
+  // Column IDs and masks have the same indices but live in separate arrays.
+  return {lanes, columns: sources.size, masks: sources.size, targets: targets.size,
+    total: 2 * sources.size + targets.size};
+}
 
 export function traceWarp(sample, pruned, round) {
   const lengths = sample.lanes.map(([, , counts]) => pruned ? counts.length : fullLength);
@@ -223,6 +248,7 @@ export function traceWarp(sample, pruned, round) {
   });
   return {
     lengths, triangles,
+    sectors: sectorTrace(sample, pruned, round),
     active: lengths.filter(n => n >= round).length,
     visited: lengths.reduce((total, n) => total + Math.min(n, round), 0),
     total: lengths.reduce((total, n) => total + n, 0),
@@ -230,8 +256,64 @@ export function traceWarp(sample, pruned, round) {
   };
 }
 
+function sectorMeter() {
+  const box = el("div", "tc-sectors");
+  const title = el("div", "tc-sector-title");
+  const heading = el("b");
+  title.append(heading, el("span", "", "1 tile = 32 bytes"));
+  const grid = el("div", "tc-sector-grid");
+  grid.setAttribute("role", "img");
+  for (const name of ["", "Column", "Mask", "Target", "Total"]) grid.append(el("span", "", name));
+  const rows = ["Full row", "Pruned"].map(name => {
+    grid.append(el("b", "", name));
+    const fields = ["columns", "masks", "targets"].map(key => {
+      const field = el("div", "tc-sector-field " + key);
+      const track = el("div", "tc-sector-track");
+      track.setAttribute("aria-hidden", "true");
+      const number = el("span");
+      const tiles = Array.from({length: key === "targets" ? 32 : 2}, () => {
+        const tile = el("i");
+        track.append(tile);
+        return tile;
+      });
+      field.append(track, number);
+      grid.append(field);
+      return {key, number, tiles};
+    });
+    const total = el("b", "tc-sector-total");
+    grid.append(total);
+    return {fields, total};
+  });
+  const delta = el("div", "tc-sector-delta");
+  box.append(title, grid, delta);
+  function draw(round, states) {
+    heading.textContent = "Memory sectors · round " + round;
+    rows.forEach(({fields, total}, i) => {
+      const s = states[i].sectors;
+      total.textContent = s.total;
+      for (const {key, tiles, number} of fields) {
+        number.textContent = s[key];
+        tiles.forEach((tile, j) => tile.classList.toggle("filled", j < s[key]));
+      }
+    });
+    const [before, after] = states.map(s => s.sectors);
+    const describe = s => "column " + s.columns + ", mask " + s.masks + ", target " + s.targets + ", total " + s.total;
+    grid.setAttribute("aria-label", "Full row, " + describe(before) + ". Pruned, " + describe(after) + ".");
+    const saved = before.total - after.total;
+    delta.textContent = (saved ? Math.abs(saved) + (saved > 0 ? " fewer" : " more") +
+      (Math.abs(saved) === 1 ? " sector" : " sectors") : "Same sector count") +
+      " this round. " + (after.targets === 0 ? "The pruned warp has finished." :
+        after.targets === 1 ? "Lane 0 reads one sector from each of the three arrays." :
+        after.columns > before.columns ? "Different starting points spread the source reads across two sectors per array." :
+        "The active lanes share one sector per source array.");
+  }
+  return {box, draw};
+}
+
 function warp(root) {
   let sample = warpSamples[0], round = 1, timer = null;
+  const meter = sectorMeter();
+  let states;
   const toolbar = el("div", "tc-playback");
   const step = el("input", "tc-scrub");
   step.type = "range";
@@ -245,6 +327,9 @@ function warp(root) {
   const picker = el("select");
   picker.setAttribute("aria-label", "Inspect a lane");
   const detail = el("span");
+  const address = el("span", "tc-address");
+  const edge = el("span");
+  detail.append(edge, address);
   for (let i = 0; i < 32; i++) {
     picker.append(new Option("Lane " + i, String(i)));
   }
@@ -316,8 +401,10 @@ function warp(root) {
     const lane = Number(picker.value);
     const [target, , counts] = sample.lanes[lane];
     const hits = counts.reduce((a, b) => a + b, 0);
-    detail.textContent = "Edge " + sample.source + " → " + target + " · Visits 12 → " +
+    edge.textContent = "Edge " + sample.source + " → " + target + " · Visits 12 → " +
       counts.length + " · " + hits + (hits === 1 ? " triangle" : " triangles");
+    const numbers = states.map(s => s.sectors.lanes[lane]?.target ?? "idle");
+    address.textContent = "Target sector · " + numbers.join(" → ");
     for (const {columns} of panels) {
       columns.forEach((col, i) => col.classList.toggle("selected", i === lane));
     }
@@ -329,12 +416,13 @@ function warp(root) {
     step.setAttribute("aria-valuetext", label.textContent);
     prev.disabled = round === 1;
     next.disabled = round === fullLength;
-    const states = [traceWarp(sample, false, round), traceWarp(sample, true, round)];
+    states = [traceWarp(sample, false, round), traceWarp(sample, true, round)];
+    meter.draw(round, states);
     panels.forEach(({columns, active, visits, matches}, i) => {
       const state = states[i];
       active.textContent = state.active + "/32 active";
       visits.textContent = state.visited + " / " + state.total + " visits";
-      matches.textContent = state.triangles + " triangles";
+      matches.textContent = state.triangles + (state.triangles === 1 ? " triangle" : " triangles");
       columns.forEach((column, lane) => {
         const n = state.lengths[lane];
         column.title = "Lane " + lane + " · " + n + " visits";
@@ -369,15 +457,70 @@ function warp(root) {
   }
   draw();
   root.replaceChildren(el("div", "tc-title", "02  /  Warp replay · ex11"), presets, toolbar,
-    legend, ...panels.map(p => p.panel), inspector, feedback,
-    el("div", "tc-note", "Read down each column. Select a lane to see its total work. Each round shows one loop iteration, independent of GPU clock time."));
+    legend, ...panels.map(p => p.panel), meter.box, inspector, feedback,
+    el("div", "tc-note", "Select a lane to see its target sector. The tiles count sectors touched in one logical round. Cache hits still count. GPU instructions can group visits differently."));
   document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); });
+}
+
+// A real four-lane slice of sample A, pruned round 5. These are the 32-bit
+// masks at column 352. Show only the five bits set in the shared source.
+const sourceMask = 0x06000e00;
+const targetMasks = [0x00000c00, 0x03000f00, 0x06000e00, 0x04000c00];
+const bitPositions = Array.from({length: 32}, (_, i) => i).filter(i => (sourceMask >>> i) & 1);
+export function traceBroadcast(mode) {
+  const sample = warpSamples[0];
+  const accesses = sectorTrace(sample, true, 5).lanes;
+  const rows = targetMasks.map((_, lane) => {
+    const from = mode === "one" ? 0 : lane;
+    const bits = bitPositions.map(i => (targetMasks[from] >>> i) & 1);
+    return {target: sample.lanes[from][0], sector: accesses[from].target, bits,
+      hits: bits.reduce((a, b) => a + b, 0)};
+  });
+  return {rows, sectors: new Set(rows.map(row => row.sector)).size,
+    loads: mode === "four" ? rows.length : 1, hits: rows.reduce((n, row) => n + row.hits, 0)};
+}
+
+function broadcast(root) {
+  const modes = ["each", "one", "four"];
+  const notes = [
+    "One warp load reaches four different target sectors. Each lane gets its own word.",
+    "All four lanes now use row 8409. Six matches disappear because the other three rows differ.",
+    "Lane 0 loads four separate words and sends each to its lane. This restores all 14 matches and still touches four sectors.",
+  ];
+  const grid = el("div", "tc-bit-grid");
+  grid.setAttribute("role", "img");
+  const summary = el("div", "tc-broadcast-summary");
+  summary.setAttribute("role", "status");
+  function draw(index) {
+    const {rows, sectors, loads, hits} = traceBroadcast(modes[index]);
+    grid.setAttribute("aria-label", rows.map((r, i) =>
+      "Lane " + i + " reads row " + r.target + " and finds " + r.hits + " matches.").join(" "));
+    grid.replaceChildren();
+    for (const name of ["Lane", "Row read", ...bitPositions, "Hits"]) grid.append(el("span", "", name));
+    rows.forEach(({target, bits, hits}, i) => {
+      grid.append(el("b", "", i), el("span", "", target));
+      for (const bit of bits) grid.append(el("span", bit ? "tc-one" : "tc-zero", bit));
+      grid.append(el("b", "", hits));
+    });
+    const stats = el("div", "tc-counts");
+    for (const [title, value] of [["Warp loads", loads], ["Sectors", sectors], ["Matches", hits + " / 14"]]) {
+      const item = el("span", "", title);
+      item.append(el("b", "", value));
+      stats.append(item);
+    }
+    summary.replaceChildren(stats, el("div", "tc-note", notes[index]));
+  }
+  draw(0);
+  root.replaceChildren(el("div", "tc-title", "03  /  Four lanes · target reads only"),
+    choices("Who reads the target words?", ["Each reads its own", "Lane 0 reads one", "Lane 0 reads four"], draw),
+    el("div", "tc-bit-label", "Column 352 · bit positions set in the source word"), grid, summary);
 }
 
 if (typeof document !== "undefined") {
   for (const root of document.querySelectorAll("[data-tc-lab]")) {
     if (root.dataset.tcLab === "words") words(root);
     if (root.dataset.tcLab === "warp") warp(root);
+    if (root.dataset.tcLab === "broadcast") broadcast(root);
     if (root.dataset.tcLab === "measurements") measurements(root);
   }
 }

@@ -202,6 +202,10 @@ test("triangle demos keep a readable fallback and load only in the matching arti
   assert.match(html, /data-tc-lab="words"/);
   assert.match(html, /data-tc-lab="measurements"/);
   assert.match(html, /data-tc-lab="warp"/);
+  assert.match(html, /data-tc-lab="broadcast"/);
+  assert.match(html, /8 instead of 14/);
+  assert.match(html, /6,311,237/);
+  assert.match(html, /3,691,407/);
   assert.match(html, /384 visits to 155/);
   assert.match(html, /37\.24, 26\.21, 25\.48 and 24\.93/);
   assert.equal(post.lang, "en");
@@ -260,4 +264,43 @@ test("ex11 replay keeps 32 matched edges and equal final triangle counts", async
     }
   });
   assert.equal(traceWarp(warpSamples[0], false, 9).triangles, 166);
+});
+
+test("ex11 sector counts use aligned addresses for each array in each logical round", async () => {
+  const { traceWarp, warpSamples } = await import("../src/triangle-lab.js");
+  const expected = [
+    [36,34,28,20,18,13,13,12,5,0,0,0],
+    [36,33,30,28,26,19,15,14,11,10,9,3],
+  ];
+  warpSamples.forEach((sample, index) => {
+    for (let round = 1; round <= 12; round++) {
+      const full = traceWarp(sample, false, round).sectors;
+      assert.deepEqual([full.columns, full.masks, full.targets, full.total], [1,1,32,34]);
+      const {sectors, active} = traceWarp(sample, true, round);
+      assert.equal(sectors.targets, active);
+      assert.equal(sectors.total, expected[index][round-1]);
+      assert.equal(sectors.lanes.filter(Boolean).length, active);
+    }
+  });
+  const last = traceWarp(warpSamples[0], true, 9).sectors;
+  assert.equal(last.lanes[0], null);
+  assert.deepEqual(last.lanes.slice(1,4).map(l => l.target), [548915,548980,549045]);
+  assert.equal(new Set(last.lanes.filter(Boolean).map(l => l.source)).size, 1);
+});
+
+test("ex11 round 5 needs four different target words for the first four lanes", async () => {
+  const { traceWarp, warpSamples, traceBroadcast } = await import("../src/triangle-lab.js");
+  const round = traceWarp(warpSamples[0], true, 5);
+  assert.equal(round.active, 16);
+  const subset = round.sectors.lanes.slice(0,4);
+  assert.deepEqual(subset.map(l => l.column), [352,352,352,352]);
+  assert.equal(new Set(subset.map(l => l.source)).size, 1);
+  const correct = traceBroadcast("each");
+  assert.deepEqual(correct.rows.map(r => r.hits), [2,4,5,3]);
+  assert.deepEqual(correct.rows.map(r => r.hits), warpSamples[0].lanes.slice(0,4).map(l => l[2][4]));
+  assert.deepEqual(correct.rows.map(r => r.sector), [546629,548904,548969,549034]);
+  for (const [mode, expected] of [["each", [1,4,14]], ["one", [1,1,8]], ["four", [4,4,14]]]) {
+    const result = traceBroadcast(mode);
+    assert.deepEqual([result.loads, result.sectors, result.hits], expected);
+  }
 });

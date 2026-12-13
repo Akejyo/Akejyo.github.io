@@ -223,6 +223,53 @@
 }
 .tc-inspect select { padding: 5px; }
 .tc-warp-note { margin: 14px 0; min-height: 3.2em; }
+.tc-sectors {
+  padding: 14px 0;
+  margin-top: 15px;
+  border-block: 1px solid var(--border);
+  font-size: 13px;
+}
+.tc-sector-title { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; }
+.tc-sector-title b { font-size: 16px; }
+.tc-sector-title span, .tc-sector-grid > span, .tc-bit-label, .tc-address { color: var(--text-secondary); }
+.tc-sector-grid {
+  display: grid;
+  grid-template-columns: 5em 4.5em 4.5em minmax(0, 1fr) 3em;
+  gap: 6px 12px;
+  text-align: center;
+  align-items: center;
+  margin: 10px 0;
+}
+.tc-sector-grid > b:not(.tc-sector-total) { text-align: left; }
+.tc-sector-total { font: 600 16px/1 var(--font-mono); }
+.tc-sector-field {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  font: 13px var(--font-mono);
+}
+.tc-sector-track { display: grid; grid-template-columns: repeat(2,10px); gap: 2px; }
+.tc-sector-field.targets .tc-sector-track { flex: 1; grid-template-columns: repeat(32,minmax(0,1fr)); }
+.tc-sector-field.targets span { min-width: 2ch; text-align: right; }
+.tc-sector-track i { background: var(--background-secondary); height: 13px; }
+.tc-sector-track i.filled { background: var(--accent-blue); }
+.tc-sector-grid .targets i.filled { background: var(--accent-red); }
+.tc-sector-delta { min-height: 3.2em; }
+.tc-address { display: block; }
+.tc-bit-label { margin: 16px 0 8px; font-size: 13px; }
+.tc-bit-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 2.2fr repeat(5, minmax(0,1fr)) 1.2fr;
+  gap: 5px;
+  font: 14px/2 var(--font-mono);
+  text-align: center;
+  align-items: center;
+}
+.tc-bit-grid :nth-child(-n+8) { color: var(--text-secondary); font: 13px/1.4 var(--font-sans); }
+.tc-bit-grid .tc-one { background: var(--accent-blue); color: white; }
+.tc-bit-grid .tc-zero { background: var(--background-secondary); color: var(--text-secondary); }
+.tc-broadcast-summary .tc-note { min-height: 4.3em; }
 
 @container (max-width: 560px) {
   .tc-playback {
@@ -244,11 +291,30 @@
   .tc-panel-head strong { text-align: right; }
   .tc-inspect { gap: 8px; font-size: 12px; }
   .tc-warp-note { font-size: 14px; }
+  .tc-sector-title b { font-size: 14px; }
+  .tc-sector-grid { font-size: 11px; grid-template-columns: 4em 3.8em 3em 1fr 2.6em; gap: 5px; }
+  .tc-sector-field { font-size: 12px; gap: 3px; }
+  .tc-sector-track { grid-template-columns: repeat(2, 6px); }
+  .tc-sector-field.targets .tc-sector-track { grid-template-columns: repeat(16, minmax(0, 1fr)); }
+  .tc-sector-track i { height: 8px; }
+  .tc-sector-total { font-size: 14px; }
+  .tc-bit-grid { gap: 2px; font-size: 12px; }
+  .tc-bit-grid :nth-child(-n+8) { font-size: 11px; }
+  .tc-lab[data-tc-lab=broadcast] .tc-options button { font-size: 12px; }
+  .tc-broadcast-summary .tc-counts b { font-size: 22px; }
   .tc-lab[data-tc-lab=words] .tc-options button { font-size: 12px; }
   .tc-counts { font-size: 12px; }
 }
+@container (max-width: 380px) {
+  .tc-sector-title span { width: 100%; font-size: 12px; }
+  .tc-sector-field.targets .tc-sector-track { grid-template-columns: repeat(8, minmax(0,1fr)); gap: 1px; }
+  .tc-sector-field.targets i { height: 6px; }
+  .tc-sector-delta { min-height: 4.8em; }
+}
 @media (forced-colors: active) {
   .tc-lab i { forced-color-adjust: none; }
+  .tc-lab .tc-sector-track i.filled { background: CanvasText; }
+  .tc-bit-grid .tc-one { outline: 1px solid; }
   .tc-lab i.done { background: CanvasText; }
   .tc-lab i.now { background: Highlight; }
   .tc-lab i.pending { background: Canvas; outline: 1px solid CanvasText; }

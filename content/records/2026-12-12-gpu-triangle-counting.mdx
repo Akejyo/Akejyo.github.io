@@ -2,19 +2,19 @@
 title: "Why did my GPU count triangles faster with fewer active threads?"
 date: "2026-12-12"
 category: HPC
-description: Step through a warp, one bitmap word at a time. Then compare the replay with measurements on 32 real graphs.
+description: Follow 32 GPU threads through a triangle count, see which memory reads they can share, and compare the replay with measurements on 32 real graphs.
 number: "030"
 author: Akejyo
 original: true
 lang: en
-readingTime: 6
+readingTime: 8
 cover: /assets/articles/triangle-words.svg
 selected: false
 ---
 
 When I read [WeTriC](/records/2026-10-1-Wedge-parallel/), I kept thinking about how to get a group of GPU threads to finish their work together. Then I tried pruning the search in my own triangle counter, BlockWord-TC.
 
-**The average number of active threads per warp instruction fell from 27.85 to 16.72. The counting kernel got faster, dropping from 37.24 to 24.93 microseconds.**
+**Across 32 graphs, the average number of active threads per warp instruction fell from 27.85 to 16.72. The counting kernel got faster, dropping from 37.24 to 24.93 microseconds.**
 
 That left me with a better question. How many of those busy threads were looking for matches they could never find?
 
@@ -47,23 +47,58 @@ In Shared, each thread handles one edge. A GPU executes threads in groups of 32 
 
 I reconstructed two groups of 32 edges from the real graph **ex11**. Within each group, the same edges occupy the same lanes before and after pruning. All 32 edges share a source row with 12 nonempty words.
 
-Press **Play** or drag the round slider. Each column is a lane. Each square is one word visit. Follow lane 31 in the first example, then switch to **One long lane** and watch lane 0.
+One visit reads three things. The **column** tells us where to look, the **mask** tells us which neighbors to check, and the **target** word tells us which of them match.
+
+The GPU groups addresses from a single load into [32-byte sectors](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#coalesced-access-to-global-memory). Eight consecutive 32-bit words fit in one aligned sector. If several lanes need words in that sector, the load touches it only once.
+
+Press **Play** or drag the slider. Each column of squares follows one lane. The tiles below the two grids count sectors touched in the highlighted round. Compare round 1 with round 12 in **One long lane**.
 
 <TriangleLab view="warp">
-  In the first group, pruning reduces 384 visits to 155 and the longest loop from 12 rounds to 9. Both scans find 404 triangles. In the second group, visits fall from 384 to 194, but one lane still needs all 12 rounds. Both scans find 336 triangles.
+  In the first group, pruning reduces 384 visits to 155 and the longest loop from 12 rounds to 9. Both scans find 404 triangles. In the second group, visits fall from 384 to 194. Both scans find 336 triangles. In the logical replay, the last round touches 34 sectors before pruning and 3 after.
 </TriangleLab>
 
 In **Shorter loop**, only three lanes still have work in round 9. By the end of that round, they have found all 404 triangles. The full scan has found just 166 and still has three rounds to go.
 
-In **One long lane**, the last round looks almost empty. Lane 0 still has to check its twelfth word. The warp runs just as many loop rounds as before, yet it makes **190 fewer word visits**.
+In **One long lane**, lane 0 still needs 12 rounds. Pruning saves **190 word visits**. Where does that help?
 
-These are two ways pruning can help. It can shorten the longest loop, and it can reduce the number of memory requests within a loop. The replay shows logical visits. A round can take many GPU instructions, and several visits can share a memory transaction. We need hardware measurements to tell how much time we saved.
+- **Round 1 touches more sectors.** All 32 lanes still read different target rows. After pruning, they start at different points in the source. The column and mask arrays each need two sectors instead of one. The total rises from 34 to 36.
+- **Round 12 touches fewer sectors.** Only lane 0 is still working. The target load touches one sector instead of 32. Add one each for the column and mask and the total falls from 34 to 3.
+
+## Could one lane read for everyone?
+
+Zoom in on lanes 0–3 of the 16 active lanes in the first group's pruned round 5. All four need the same source mask at column 352. They already share that read. But each edge leads to a **different target row**. In ex11 each bitmap row spans 520 words, so even adjacent rows are 2,080 bytes apart.
+
+Try sending lane 0's target word to all four lanes. The five bit positions below are the only ones set in the source mask. A 1 in a target row closes a triangle.
+
+<TriangleLab view="broadcast">
+  The four target words contribute 2, 4, 5 and 3 matches. Broadcasting the first word gives 8 instead of 14. Having lane 0 load all four words restores the correct answer and still touches four sectors.
+</TriangleLab>
+
+A [warp shuffle](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html#warp-shuffle-functions) can copy a register value between lanes. If lane 0 fetches just its own word, the other lanes never see their data. If it fetches all four, it needs four separate scalar loads plus the shuffles. Letting each lane supply its own address gets all four words with **one warp load instruction covering four sectors**.
 
 ## What did the GPU actually do?
 
-On the full **ex11** graph, pruning cut visits from 5.22 million to 2.49 million. The average number of active lanes per executed warp instruction dropped from **28.43 to 15.44**. Kernel time fell from **72.64 to 40.67 µs**. That activity metric includes instructions outside the lookup loop, too.
+The replay follows the source loop. The compiled kernel handles eight words at a time, then handles groups of four, two and one. In **One long lane**, the full scan takes 8 + 4 target loads. With uneven lengths, different lanes need all three remainder paths. The warp issues 8 + 4 + 2 + 1 loads, yet those loads touch **194 target sectors instead of 384**.
 
-I ran the same 32-bit counting kernel on 32 graphs on an RTX 5060 Laptop GPU. Each step below keeps the previous restrictions. **Reject disjoint** drops an entire edge when the remaining source and target ranges cannot overlap.
+I profiled the **entire ex11 graph** on an RTX 5060 Laptop GPU. The table combines Nsight Compute counters with separate CUDA event timings for the same 32-bit kernel.
+
+| Full graph | Full scan | Pruned |
+| --- | ---: | ---: |
+| Active lanes per warp instruction | 28.43 | 15.44 |
+| Global load requests | 600,936 | 645,240 |
+| L1 sectors per request | 10.50 | 5.72 |
+| L1 global load sectors | 6,311,237 | 3,691,407 |
+| L2 read sectors | 2.449 M | 1.242 M |
+| DRAM reads | 12.98 MiB | 10.12 MiB |
+| **Kernel time** | **72.64 µs** | **40.67 µs** |
+
+**The kernel issued more load requests, but each request touched fewer sectors on average.** The [GPU memory pipeline](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html) can split a scattered request into several batches. Fewer sectors can ease that pressure. Some reads also hit in cache, which helps explain why L1 sector accesses fell 41.5% while DRAM bytes fell 22.0%.
+
+The kernel ran **1.79× faster**. The falling active-lane count tells us how many threads participated in an average instruction. The sector counts tell us how much memory work those threads asked the GPU to do.
+
+## Does pruning help on other graphs?
+
+I ran the same kernel on 32 graphs, including ex11. Each step below keeps the previous restrictions. **Reject disjoint** drops an entire edge when the remaining source and target ranges cannot overlap.
 
 <TriangleLab view="measurements">
   Across 32 graphs, the geometric mean times were 37.24, 26.21, 25.48 and 24.93 µs. Skipping the prefix accounted for the largest drop.
@@ -109,4 +144,4 @@ Now when I look at a GPU profile, I start with three questions. **Which lookups 
 
 **Measurement notes**
 
-I took the median within each process, then the median of three passes per graph. The width sweep used the geometric mean of two pass medians. Cross-graph summaries use geometric means. CUDA events include counting and the device reduction. Graph construction, packing, uploads and result readback are outside the timer. I collected Nsight Compute counters separately. The first two demos replay the algorithm in your browser. The timing chart uses recorded GPU measurements.
+I took the median within each process, then the median of three passes per graph. The width sweep used the geometric mean of two pass medians. Cross-graph summaries use geometric means. CUDA events include counting and the device reduction. Graph construction, packing, uploads and result readback are outside the timer. The warp replay reconstructs addresses from ex11. It counts each array's sectors separately on each logical round. The four-lane demo models three ways to read the same data. The profiler table and timing chart use recorded GPU measurements.
